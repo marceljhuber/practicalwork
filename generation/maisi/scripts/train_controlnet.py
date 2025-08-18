@@ -58,17 +58,9 @@ def main():
 
     # Step 0: configuration
     logger = logging.getLogger("maisi.controlnet.training")
-    # whether to use distributed data parallel
-    use_ddp = args.gpus > 1
-    if use_ddp:
-        rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ["WORLD_SIZE"])
-        device = setup_ddp(rank, world_size)
-        logger.addFilter(RankFilter())
-    else:
-        rank = 0
-        world_size = 1
-        device = torch.device(f"cuda:{rank}")
+    rank = 0
+    world_size = 1
+    device = torch.device(f"cuda:{rank}")
 
     torch.cuda.set_device(device)
     logger.info(f"Number of GPUs: {torch.cuda.device_count()}")
@@ -89,10 +81,9 @@ def main():
         setattr(args, k, v)
 
     # initialize tensorboard writer
-    if rank == 0:
-        tensorboard_path = os.path.join(args.tfevent_path, args.exp_name)
-        Path(tensorboard_path).mkdir(parents=True, exist_ok=True)
-        tensorboard_writer = SummaryWriter(tensorboard_path)
+    tensorboard_path = os.path.join(args.tfevent_path, args.exp_name)
+    Path(tensorboard_path).mkdir(parents=True, exist_ok=True)
+    tensorboard_writer = SummaryWriter(tensorboard_path)
 
     # Step 1: set data loader
     train_loader, _ = prepare_maisi_controlnet_json_dataloader(
@@ -177,13 +168,8 @@ def main():
             images = batch["image"].to(device) * scale_factor
             labels = batch["label"].to(device)
             # get corresponding conditions
-            if include_body_region:
-                top_region_index_tensor = batch["top_region_index"].to(device)
-                bottom_region_index_tensor = batch["bottom_region_index"].to(device)
-            # We trained with only CT in this version
             if include_modality:
                 modality_tensor = torch.ones((len(images),), dtype=torch.long).to(device)
-            spacing_tensor = batch["spacing"].to(device)
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -226,18 +212,7 @@ def main():
                 unet_inputs = {
                     "x": noisy_latent,
                     "timesteps": timesteps,
-                    "spacing_tensor": spacing_tensor,
-                    "down_block_additional_residuals": down_block_res_samples,
-                    "mid_block_additional_residual": mid_block_res_sample,
                 }
-                # Add extra arguments if include_body_region is True
-                if include_body_region:
-                    unet_inputs.update(
-                        {
-                            "top_region_index_tensor": top_region_index_tensor,
-                            "bottom_region_index_tensor": bottom_region_index_tensor,
-                        }
-                    )
                 if include_modality:
                     unet_inputs.update(
                         {

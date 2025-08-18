@@ -200,12 +200,8 @@ def main():
             print(f"{k}: {v}")
 
     check_input(
-        args.body_region,
-        args.anatomy_list,
         args.label_dict_json,
         args.output_size,
-        args.spacing,
-        args.controllable_anatomy_size,
     )
     latent_shape = [args.latent_channels, args.output_size[0] // 4, args.output_size[1] // 4, args.output_size[2] // 4]
     print("Network definition and inference inputs have been loaded.")
@@ -231,27 +227,11 @@ def main():
     monai.networks.utils.copy_model_state(controlnet, diffusion_unet.state_dict())
     controlnet.load_state_dict(checkpoint_controlnet["controlnet_state_dict"], strict=True)
 
-    mask_generation_autoencoder = define_instance(args, "mask_generation_autoencoder").to(device)
-    checkpoint_mask_generation_autoencoder = torch.load(
-        args.trained_mask_generation_autoencoder_path, weights_only=True
-    )
-    mask_generation_autoencoder.load_state_dict(checkpoint_mask_generation_autoencoder)
-
-    mask_generation_diffusion_unet = define_instance(args, "mask_generation_diffusion").to(device)
-    checkpoint_mask_generation_diffusion_unet = torch.load(
-        args.trained_mask_generation_diffusion_path, weights_only=False
-    )
-    mask_generation_diffusion_unet.load_state_dict(checkpoint_mask_generation_diffusion_unet["unet_state_dict"])
-    mask_generation_scale_factor = checkpoint_mask_generation_diffusion_unet["scale_factor"]
-
     print("All the trained model weights have been loaded.")
 
     # ## Define the LDM Sampler, which contains functions that will perform the inference.
     ldm_sampler = LDMSampler(
-        args.body_region,
-        args.anatomy_list,
         args.all_mask_files_json,
-        args.all_anatomy_size_conditions_json,
         args.all_mask_files_base_dir,
         args.label_dict_json,
         args.label_dict_remap_json,
@@ -260,25 +240,16 @@ def main():
         controlnet,
         noise_scheduler,
         scale_factor,
-        mask_generation_autoencoder,
-        mask_generation_diffusion_unet,
-        mask_generation_scale_factor,
-        mask_generation_noise_scheduler,
         device,
         latent_shape,
         args.mask_generation_latent_shape,
         args.output_size,
         args.output_dir,
-        args.controllable_anatomy_size,
         image_output_ext=args.image_output_ext,
         label_output_ext=args.label_output_ext,
-        spacing=args.spacing,
         modality=args.modality,
         num_inference_steps=args.num_inference_steps,
-        mask_generation_num_inference_steps=args.mask_generation_num_inference_steps,
         random_seed=args.random_seed,
-        autoencoder_sliding_window_infer_size=args.autoencoder_sliding_window_infer_size,
-        autoencoder_sliding_window_infer_overlap=args.autoencoder_sliding_window_infer_overlap,
     )
 
     print(f"The generated image/mask pairs will be saved in {args.output_dir}.")

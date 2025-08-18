@@ -55,7 +55,6 @@ def prepare_data(
     cache_rate: float,
     num_workers: int = 2,
     batch_size: int = 1,
-    include_body_region: bool = False,
 ) -> DataLoader:
     """
     Prepare training data.
@@ -66,7 +65,6 @@ def prepare_data(
         cache_rate (float): Cache rate for dataset.
         num_workers (int): Number of workers for data loading.
         batch_size (int): Mini-batch size.
-        include_body_region (bool): Whether to include body region in data
 
     Returns:
         DataLoader: Data loader for training.
@@ -79,20 +77,8 @@ def prepare_data(
     train_transforms_list = [
         monai.transforms.LoadImaged(keys=["image"]),
         monai.transforms.EnsureChannelFirstd(keys=["image"]),
-        monai.transforms.Lambdad(keys="spacing", func=lambda x: _load_data_from_file(x, "spacing")),
-        monai.transforms.Lambdad(keys="spacing", func=lambda x: x * 1e2),
     ]
-    if include_body_region:
-        train_transforms_list += [
-            monai.transforms.Lambdad(
-                keys="top_region_index", func=lambda x: _load_data_from_file(x, "top_region_index")
-            ),
-            monai.transforms.Lambdad(
-                keys="bottom_region_index", func=lambda x: _load_data_from_file(x, "bottom_region_index")
-            ),
-            monai.transforms.Lambdad(keys="top_region_index", func=lambda x: x * 1e2),
-            monai.transforms.Lambdad(keys="bottom_region_index", func=lambda x: x * 1e2),
-        ]
+
     train_transforms = Compose(train_transforms_list)
 
     train_ds = monai.data.CacheDataset(
@@ -199,7 +185,6 @@ def train_one_epoch(
     num_train_timesteps: int,
     device: torch.device,
     logger: logging.Logger,
-    local_rank: int,
     amp: bool = True,
 ) -> torch.Tensor:
     """
@@ -219,18 +204,16 @@ def train_one_epoch(
         num_train_timesteps (int): Number of training timesteps.
         device (torch.device): Device to use for training.
         logger (logging.Logger): Logger for logging information.
-        local_rank (int): Local rank for distributed training.
         amp (bool): Use automatic mixed precision training.
 
     Returns:
         torch.Tensor: Training loss for the epoch.
     """
-    include_body_region = unet.include_top_region_index_input
     include_modality = unet.num_class_embeds is not None
 
-    if local_rank == 0:
-        current_lr = optimizer.param_groups[0]["lr"]
-        logger.info(f"Epoch {epoch + 1}, lr {current_lr}.")
+
+    current_lr = optimizer.param_groups[0]["lr"]
+    logger.info(f"Epoch {epoch + 1}, lr {current_lr}.")
 
     _iter = 0
     loss_torch = torch.zeros(2, dtype=torch.float, device=device)
@@ -243,9 +226,6 @@ def train_one_epoch(
         images = train_data["image"].to(device)
         images = images * scale_factor
 
-        if include_body_region:
-            top_region_index_tensor = train_data["top_region_index"].to(device)
-            bottom_region_index_tensor = train_data["bottom_region_index"].to(device)
         # We trained with only CT in this version
         if include_modality:
             modality_tensor = torch.ones((len(images),), dtype=torch.long).to(device)
@@ -269,14 +249,7 @@ def train_one_epoch(
                 "timesteps": timesteps,
                 "spacing_tensor": spacing_tensor,
             }
-            # Add extra arguments if include_body_region is True
-            if include_body_region:
-                unet_inputs.update(
-                    {
-                        "top_region_index_tensor": top_region_index_tensor,
-                        "bottom_region_index_tensor": bottom_region_index_tensor,
-                    }
-                )
+
             if include_modality:
                 unet_inputs.update(
                     {
@@ -315,12 +288,12 @@ def train_one_epoch(
         loss_torch[0] += loss.item()
         loss_torch[1] += 1.0
 
-        if local_rank == 0:
-            logger.info(
-                "[{0}] epoch {1}, iter {2}/{3}, loss: {4:.4f}, lr: {5:.12f}.".format(
-                    str(datetime.now())[:19], epoch + 1, _iter, len(train_loader), loss.item(), current_lr
-                )
+
+        logger.info(
+            "[{0}] epoch {1}, iter {2}/{3}, loss: {4:.4f}, lr: {5:.12f}.".format(
+                str(datetime.now())[:19], epoch + 1, _iter, len(train_loader), loss.item(), current_lr
             )
+        )
 
     if dist.is_initialized():
         dist.all_reduce(loss_torch, op=torch.distributed.ReduceOp.SUM)
@@ -363,7 +336,7 @@ def save_checkpoint(
 
 
 def diff_model_train(
-    env_config_path: str, model_config_path: str, model_def_path: str, num_gpus: int, amp: bool = True
+    env_config_path: str, model_config_path: str, model_def_path: str, amp: bool = True
 ) -> None:
     """
     Main function to train a diffusion model.
@@ -372,32 +345,29 @@ def diff_model_train(
         env_config_path (str): Path to the environment configuration file.
         model_config_path (str): Path to the model configuration file.
         model_def_path (str): Path to the model definition file.
-        num_gpus (int): Number of GPUs to use for training.
         amp (bool): Use automatic mixed precision training.
     """
     args = load_config(env_config_path, model_config_path, model_def_path)
-    local_rank, world_size, device = initialize_distributed(num_gpus)
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
     logger = setup_logging("training")
 
     logger.info(f"Using {device} of {world_size}")
 
-    if local_rank == 0:
-        logger.info(f"[config] ckpt_folder -> {args.model_dir}.")
-        logger.info(f"[config] data_root -> {args.embedding_base_dir}.")
-        logger.info(f"[config] data_list -> {args.json_data_list}.")
-        logger.info(f"[config] lr -> {args.diffusion_unet_train['lr']}.")
-        logger.info(f"[config] num_epochs -> {args.diffusion_unet_train['n_epochs']}.")
-        logger.info(f"[config] num_train_timesteps -> {args.noise_scheduler['num_train_timesteps']}.")
+    logger.info(f"[config] ckpt_folder -> {args.model_dir}.")
+    logger.info(f"[config] data_root -> {args.embedding_base_dir}.")
+    logger.info(f"[config] data_list -> {args.json_data_list}.")
+    logger.info(f"[config] lr -> {args.diffusion_unet_train['lr']}.")
+    logger.info(f"[config] num_epochs -> {args.diffusion_unet_train['n_epochs']}.")
+    logger.info(f"[config] num_train_timesteps -> {args.noise_scheduler['num_train_timesteps']}.")
 
-        Path(args.model_dir).mkdir(parents=True, exist_ok=True)
+    Path(args.model_dir).mkdir(parents=True, exist_ok=True)
 
     unet = load_unet(args, device, logger)
     noise_scheduler = define_instance(args, "noise_scheduler")
-    include_body_region = unet.include_top_region_index_input
 
     filenames_train = load_filenames(args.json_data_list)
-    if local_rank == 0:
-        logger.info(f"num_files_train: {len(filenames_train)}")
+    logger.info(f"num_files_train: {len(filenames_train)}")
 
     train_files = []
     for _i in range(len(filenames_train)):
@@ -407,21 +377,17 @@ def diff_model_train(
 
         str_info = os.path.join(args.embedding_base_dir, filenames_train[_i]) + ".json"
         train_files_i = {"image": str_img, "spacing": str_info}
-        if include_body_region:
-            train_files_i["top_region_index"] = str_info
-            train_files_i["bottom_region_index"] = str_info
         train_files.append(train_files_i)
     if dist.is_initialized():
         train_files = partition_dataset(
             data=train_files, shuffle=True, num_partitions=dist.get_world_size(), even_divisible=True
-        )[local_rank]
+        )[0]
 
     train_loader = prepare_data(
         train_files,
         device,
         args.diffusion_unet_train["cache_rate"],
         batch_size=args.diffusion_unet_train["batch_size"],
-        include_body_region=include_body_region,
     )
 
     scale_factor = calculate_scale_factor(train_loader, device, logger)
@@ -452,24 +418,23 @@ def diff_model_train(
             args.noise_scheduler["num_train_timesteps"],
             device,
             logger,
-            local_rank,
             amp=amp,
         )
 
         loss_torch = loss_torch.tolist()
-        if torch.cuda.device_count() == 1 or local_rank == 0:
-            loss_torch_epoch = loss_torch[0] / loss_torch[1]
-            logger.info(f"epoch {epoch + 1} average loss: {loss_torch_epoch:.4f}.")
 
-            save_checkpoint(
-                epoch,
-                unet,
-                loss_torch_epoch,
-                args.noise_scheduler["num_train_timesteps"],
-                scale_factor,
-                args.model_dir,
-                args,
-            )
+        loss_torch_epoch = loss_torch[0] / loss_torch[1]
+        logger.info(f"epoch {epoch + 1} average loss: {loss_torch_epoch:.4f}.")
+
+        save_checkpoint(
+            epoch,
+            unet,
+            loss_torch_epoch,
+            args.noise_scheduler["num_train_timesteps"],
+            scale_factor,
+            args.model_dir,
+            args,
+        )
 
     if dist.is_initialized():
         dist.destroy_process_group()
@@ -492,8 +457,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--model_def", type=str, default="./configs/config_maisi.json", help="Path to model definition file"
     )
-    parser.add_argument("--num_gpus", type=int, default=1, help="Number of GPUs to use for training")
     parser.add_argument("--no_amp", dest="amp", action="store_false", help="Disable automatic mixed precision training")
 
     args = parser.parse_args()
-    diff_model_train(args.env_config, args.model_config, args.model_def, args.num_gpus, args.amp)
+    diff_model_train(args.env_config, args.model_config, args.model_def, args.amp)

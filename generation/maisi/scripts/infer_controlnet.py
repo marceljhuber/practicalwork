@@ -54,17 +54,9 @@ def main():
 
     # Step 0: configuration
     logger = logging.getLogger("maisi.controlnet.infer")
-    # whether to use distributed data parallel
-    use_ddp = args.gpus > 1
-    if use_ddp:
-        rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ["WORLD_SIZE"])
-        device = setup_ddp(rank, world_size)
-        logger.addFilter(RankFilter())
-    else:
-        rank = 0
-        world_size = 1
-        device = torch.device(f"cuda:{rank}")
+    rank = 0
+    world_size = 1
+    device = torch.device(f"cuda:{rank}")
 
     torch.cuda.set_device(device)
     logger.info(f"Number of GPUs: {torch.cuda.device_count()}")
@@ -154,21 +146,13 @@ def main():
         # get label mask
         labels = batch["label"].to(device)
         # get corresponding conditions
-        if include_body_region:
-            top_region_index_tensor = batch["top_region_index"].to(device)
-            bottom_region_index_tensor = batch["bottom_region_index"].to(device)
-        else:
-            top_region_index_tensor = None
-            bottom_region_index_tensor = None
-        spacing_tensor = batch["spacing"].to(device)
         modality_tensor = args.controlnet_infer["modality"] * torch.ones((len(labels),), dtype=torch.long).to(device)
-        out_spacing = tuple((batch["spacing"].squeeze().numpy() / 100).tolist())
         # get target dimension
         dim = batch["dim"]
         output_size = (dim[0].item(), dim[1].item(), dim[2].item())
         latent_shape = (args.latent_channels, output_size[0] // 4, output_size[1] // 4, output_size[2] // 4)
-        # check if output_size and out_spacing are valid.
-        check_input(None, None, None, output_size, out_spacing, None)
+        # check if output_size is valid.
+        check_input(output_size)
         # generate a single synthetic image using a latent diffusion model with controlnet.
         synthetic_images, _ = ldm_conditional_sample_one_image(
             autoencoder=autoencoder,
@@ -178,16 +162,11 @@ def main():
             scale_factor=scale_factor,
             device=device,
             combine_label_or=labels,
-            top_region_index_tensor=top_region_index_tensor,
-            bottom_region_index_tensor=bottom_region_index_tensor,
-            spacing_tensor=spacing_tensor,
             modality_tensor=modality_tensor,
             latent_shape=latent_shape,
             output_size=output_size,
             noise_factor=1.0,
             num_inference_steps=args.controlnet_infer["num_inference_steps"],
-            autoencoder_sliding_window_infer_size=args.controlnet_infer["autoencoder_sliding_window_infer_size"],
-            autoencoder_sliding_window_infer_overlap=args.controlnet_infer["autoencoder_sliding_window_infer_overlap"],
         )
         # save image/label pairs
         labels = decollate_batch(batch)[0]["label"]
@@ -206,8 +185,6 @@ def main():
             separate_folder=False,
         )
         label_saver(labels)
-    if use_ddp:
-        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

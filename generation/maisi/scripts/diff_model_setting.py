@@ -71,22 +71,3 @@ def load_config(env_config_path: str, model_config_path: str, model_def_path: st
         setattr(args, k, v)
 
     return args
-
-
-def initialize_distributed(num_gpus: int) -> tuple:
-    """
-    Initialize distributed training.
-
-    Returns:
-        tuple: local_rank, world_size, and device.
-    """
-    if torch.cuda.is_available() and num_gpus > 1:
-        dist.init_process_group(backend="nccl", init_method="env://")
-        local_rank = dist.get_rank()
-        world_size = dist.get_world_size()
-    else:
-        local_rank = 0
-        world_size = 1
-    device = torch.device("cuda", local_rank)
-    torch.cuda.set_device(device)
-    return local_rank, world_size, device

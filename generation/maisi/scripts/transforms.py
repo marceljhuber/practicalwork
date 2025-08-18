@@ -40,69 +40,6 @@ from monai.transforms import (
     SpatialPadd,
 )
 
-SUPPORT_MODALITIES = ["ct", "mri"]
-
-
-def define_fixed_intensity_transform(modality: str, image_keys: List[str] = ["image"]) -> List:
-    """
-    Define fixed intensity transform based on the modality.
-
-    Args:
-        modality (str): The imaging modality, either 'ct' or 'mri'.
-        image_keys (List[str], optional): List of image keys. Defaults to ["image"].
-
-    Returns:
-        List: A list of intensity transforms.
-    """
-    if modality not in SUPPORT_MODALITIES:
-        warnings.warn(
-            f"Intensity transform only support {SUPPORT_MODALITIES}. Got {modality}. Will not do any intensity transform and will use original intensities."
-        )
-
-    modality = modality.lower()  # Normalize modality to lowercase
-
-    intensity_transforms = {
-        "mri": [
-            ScaleIntensityRangePercentilesd(keys=image_keys, lower=0.0, upper=99.5, b_min=0.0, b_max=1, clip=False)
-        ],
-        "ct": [ScaleIntensityRanged(keys=image_keys, a_min=-1000, a_max=1000, b_min=0.0, b_max=1.0, clip=True)],
-    }
-
-    if modality not in intensity_transforms:
-        return []
-
-    return intensity_transforms[modality]
-
-
-def define_random_intensity_transform(modality: str, image_keys: List[str] = ["image"]) -> List:
-    """
-    Define random intensity transform based on the modality.
-
-    Args:
-        modality (str): The imaging modality, either 'ct' or 'mri'.
-        image_keys (List[str], optional): List of image keys. Defaults to ["image"].
-
-    Returns:
-        List: A list of random intensity transforms.
-    """
-    modality = modality.lower()  # Normalize modality to lowercase
-    if modality not in SUPPORT_MODALITIES:
-        warnings.warn(
-            f"Intensity transform only support {SUPPORT_MODALITIES}. Got {modality}. Will not do any intensity transform and will use original intensities."
-        )
-
-    if modality == "ct":
-        return []  # CT HU intensity is stable across different datasets
-    elif modality == "mri":
-        return [
-            RandBiasFieldd(keys=image_keys, prob=0.3, coeff_range=(0.0, 0.3)),
-            RandGibbsNoised(keys=image_keys, prob=0.3, alpha=(0.5, 1.0)),
-            RandAdjustContrastd(keys=image_keys, prob=0.3, gamma=(0.5, 2.0)),
-            RandHistogramShiftd(keys=image_keys, prob=0.05, num_control_points=10),
-        ]
-    else:
-        return []
-
 
 def define_vae_transform(
     is_train: bool,
@@ -246,12 +183,8 @@ class VAE_Transform:
         self,
         is_train: bool,
         random_aug: bool,
-        k: int = 4,
-        patch_size: List[int] = [128, 128, 128],
-        val_patch_size: Optional[List[int]] = None,
         output_dtype: torch.dtype = torch.float32,
         spacing_type: str = "original",
-        spacing: Optional[List[float]] = None,
         image_keys: List[str] = ["image"],
         label_keys: List[str] = [],
         additional_keys: List[str] = [],
@@ -280,45 +213,24 @@ class VAE_Transform:
             )
 
         self.is_train = is_train
-        self.transform_dict = {}
 
-        for modality in ["ct", "mri"]:
-            self.transform_dict[modality] = define_vae_transform(
+        self.transform = define_vae_transform(
                 is_train=is_train,
                 modality=modality,
                 random_aug=random_aug,
-                k=k,
-                patch_size=patch_size,
-                val_patch_size=val_patch_size,
                 output_dtype=output_dtype,
                 spacing_type=spacing_type,
-                spacing=spacing,
                 image_keys=image_keys,
                 label_keys=label_keys,
                 additional_keys=additional_keys,
                 select_channel=select_channel,
-            )
+        )
 
-    def __call__(self, img: dict, fixed_modality: Optional[str] = None) -> dict:
+    def __call__(self, img: dict) -> dict:
         """
-        Apply the appropriate transform to the input image.
-
-        Args:
-            img (dict): Input image dictionary.
-            fixed_modality (Optional[str], optional): Fixed modality to use. Defaults to None.
-
-        Returns:
-            Composed Transform
-
-        Raises:
-            ValueError: If the modality is not 'ct' or 'mri'.
+        Apply the transform to the input image.
         """
-        modality = fixed_modality or img["class"]
-        modality = modality.lower()  # Normalize modality to lowercase
-        if modality not in ["ct", "mri"]:
-            warnings.warn(
-                f"Intensity transform only support {SUPPORT_MODALITIES}. Got {modality}. Will not do any intensity transform and will use original intensities."
-            )
 
-        transform = self.transform_dict[modality]
+
+        transform = self.transform
         return transform(img)

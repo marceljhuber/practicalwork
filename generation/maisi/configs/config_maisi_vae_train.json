@@ -6,7 +6,7 @@
         "select_channel": 0
     },
     "autoencoder_train": {
-        "batch_size": 1,
+        "batch_size": 8,
         "patch_size": [64, 64, 64],
         "val_batch_size": 1,
         "val_patch_size": null,
@@ -19,6 +19,6 @@
         "val_interval": 10,
         "cache": 0.5,
         "amp": true,
-        "n_epochs": 1
+        "n_epochs": 1000
     }
 }

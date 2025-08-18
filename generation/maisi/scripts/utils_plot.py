@@ -104,16 +104,41 @@ def visualize_one_slice_in_3d(image, axis: int = 2, center=None, mask_bool=True,
 def show_image(image, title="mask"):
     """
     Plot and display an input image.
-
-    Args:
-        image (numpy.ndarray): Image to be displayed. Expected shape: [H, W] for grayscale or [H, W, 3] for RGB.
-        title (str, optional): Title for the plot. Defaults to "mask".
+    Accepts image shapes like:
+        - [H, W] for grayscale
+        - [H, W, 3] for RGB
+        - [1, H, W] or [3, H, W]
+        - [H, 1, W] or [H, 3, W]  ← added case
     """
-    plt.figure("check", (24, 12))
-    plt.subplot(1, 2, 1)
+    # Handle unexpected channel location
+    if image.ndim == 3:
+        if image.shape[0] == 1:
+            image = image[0]
+        elif image.shape[0] == 3:
+            image = np.transpose(image, (1, 2, 0))  # (3, H, W) → (H, W, 3)
+        elif image.shape[1] == 1:
+            image = image[:, 0, :]
+        elif image.shape[1] == 3:
+            image = np.transpose(image, (0, 2, 1))  # (H, 3, W) → (H, W, 3)
+
+    # Rotate back if needed
+    if image.ndim == 2 and image.shape[0] < image.shape[1]:
+        image = np.transpose(image)
+
+    # Plot
+    plt.figure("check", (8, 8))
     plt.title(title)
-    plt.imshow(image)
+    if image.ndim == 2:
+        plt.imshow(image, cmap="gray")
+    else:
+        plt.imshow(image)
+    plt.axis("off")
     plt.show()
+
+
+
+
+
 
 
 def to_shape(a, shape):
@@ -193,3 +218,32 @@ def get_xyz_plot(image, center_loc_axis, mask_bool=True, n_label=105, colorize=N
         img_list.append(img)
         img = np.concatenate(img_list, axis=2).transpose([1, 2, 0])
     return img
+
+
+def get_xy_plot(image, center_loc=None, mask_bool=True, n_label=105, colorize=None):
+    """
+    Generate an XY plot of a 2D image.
+
+    Args:
+        image (torch.Tensor): Input 2D image tensor. Expected shape: [1, H, W].
+        center_loc (tuple, optional): Not used here but kept for API compatibility.
+        mask_bool (bool, optional): Whether to apply masking. Defaults to True.
+        n_label (int, optional): Number of labels. Only used if `colorize` is provided.
+        colorize (torch.Tensor, optional): Colorization weights. Optional.
+
+    Returns:
+        numpy.ndarray: RGB visualization of the 2D image.
+    """
+    # Flip to match orientation if needed
+    image = torch.flip(image.unsqueeze(0), [-2, -1])  # [1, 1, H, W]
+
+    # Use the existing visualize_one_slice_in_3d logic but simplified for axis=0
+    img = visualize_one_slice_in_3d(
+        image, axis=0, center=0, mask_bool=mask_bool, n_label=n_label, colorize=colorize
+    )  # This should return an image of shape [C, H, W] or [H, W, C] depending on your function
+
+    if img.ndim == 3:
+        img = img.transpose([1, 2, 0])  # [H, W, C]
+
+    return img
+

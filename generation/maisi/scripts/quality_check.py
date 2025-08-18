@@ -12,61 +12,6 @@
 import numpy as np
 
 
-def get_masked_data(label_data, image_data, labels):
-    """
-    Extracts and returns the image data corresponding to specified labels within a 3D volume.
-
-    This function efficiently masks the `image_data` array based on the provided `labels` in the `label_data` array.
-    The function handles cases with both a large and small number of labels, optimizing performance accordingly.
-
-    Args:
-        label_data (np.ndarray): A NumPy array containing label data, representing different anatomical
-                                 regions or classes in a 3D medical image.
-        image_data (np.ndarray): A NumPy array containing the image data from which the relevant regions
-                                 will be extracted.
-        labels (list of int): A list of integers representing the label values to be used for masking.
-
-    Returns:
-        np.ndarray: A NumPy array containing the elements of `image_data` that correspond to the specified
-                    labels in `label_data`. If no labels are provided, an empty array is returned.
-
-    Raises:
-        ValueError: If `image_data` and `label_data` do not have the same shape.
-
-    Example:
-        label_int_dict = {"liver": [1], "kidney": [5, 14]}
-        masked_data = get_masked_data(label_data, image_data, label_int_dict["kidney"])
-    """
-
-    # Check if the shapes of image_data and label_data match
-    if image_data.shape != label_data.shape:
-        raise ValueError(
-            f"Shape mismatch: image_data has shape {image_data.shape}, "
-            f"but label_data has shape {label_data.shape}. They must be the same."
-        )
-
-    if not labels:
-        return np.array([])  # Return an empty array if no labels are provided
-
-    labels = list(set(labels))  # remove duplicate items
-
-    # Optimize performance based on the number of labels
-    num_label_acceleration_thresh = 3
-    if len(labels) >= num_label_acceleration_thresh:
-        # if many labels, np.isin is faster
-        mask = np.isin(label_data, labels)
-    else:
-        # Use logical OR to combine masks if the number of labels is small
-        mask = np.zeros_like(label_data, dtype=bool)
-        for label in labels:
-            mask = np.logical_or(mask, label_data == label)
-
-    # Retrieve the masked data
-    masked_data = image_data[mask.astype(bool)]
-
-    return masked_data
-
-
 def is_outlier(statistics, image_data, label_data, label_int_dict):
     """
     Perform a quality check on the generated image by comparing its statistics with precomputed thresholds.
