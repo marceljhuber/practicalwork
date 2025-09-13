@@ -1,11 +1,12 @@
 {
     "data_base_dir": "./data",
     "embedding_base_dir": "./embeddings",
+    "image_path": "/home/user/Thesis/data/KermanyV3_resized",
     "json_data_list": "./dataset.json",
     "model_dir": "./models",
     "model_filename": "diff_unet_ckpt.pt",
     "output_dir": "./predictions",
-    "output_prefix": "unet_3d",
-    "trained_autoencoder_path": "./models/autoencoder_epoch273.pt",
+    "output_prefix": "unet_2d",
+    "trained_autoencoder_path": null,
     "existing_ckpt_filepath": null
 }

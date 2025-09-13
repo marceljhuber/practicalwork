@@ -12,25 +12,52 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import logging
 import os
+import random
+from collections import defaultdict
 from datetime import datetime
-from pathlib import Path
 
 import monai
 import torch
 import torch.distributed as dist
 from monai.data import DataLoader, partition_dataset
-from monai.networks.schedulers import RFlowScheduler
 from monai.networks.schedulers.ddpm import DDPMPredictionType
 from monai.transforms import Compose
 from monai.utils import first
 from torch.amp import GradScaler, autocast
 from torch.nn.parallel import DistributedDataParallel
 
-from .diff_model_setting import initialize_distributed, load_config, setup_logging
-from .utils import define_instance
+from diff_model_setting import load_config, setup_logging
+from utils import define_instance
+
+
+from pathlib import Path
+
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+
+def latent_pt_path(embedding_base_dir: str, image_root: str, image_path: str) -> str:
+    """
+    Mirror image_path relative to image_root inside embedding_base_dir,
+    and change suffix to *_emb.pt
+    """
+    image_root = Path(image_root).resolve()
+    ipath = Path(image_path).resolve()
+    rel = ipath.relative_to(image_root)
+
+    # strip extension and append _emb.pt
+    if rel.suffix.lower() in IMG_EXTS:
+        stem = rel.with_suffix("")                     # drop .jpeg/.png/...
+    elif "".join(rel.suffixes[-2:]).lower() == ".nii.gz":
+        stem = Path(str(rel)[:-7])                     # drop .nii.gz
+    else:
+        stem = rel.with_suffix("")                     # default
+
+    emb_rel = stem.with_name(stem.name + "_emb.pt")
+    return str((Path(embedding_base_dir).resolve() / emb_rel).as_posix())
+
 
 
 def load_filenames(data_list_path: str) -> list:
@@ -47,6 +74,37 @@ def load_filenames(data_list_path: str) -> list:
         json_data = json.load(file)
     filenames_train = json_data["training"]
     return [_item["image"].replace(".nii.gz", "_emb.nii.gz") for _item in filenames_train]
+
+def load_dataset_by_patient_id(root_dir, split_ratio=0.8, seed=42):
+    random.seed(seed)
+
+    train_dir = os.path.join(root_dir, "train")
+
+    # Gather all image paths from train subdirectories (0, 1, 2, 3)
+    all_image_paths = glob.glob(os.path.join(train_dir, "*", "*.jpeg"))
+
+    # Group image paths by patient ID
+    patient_dict = defaultdict(list)
+    for path in all_image_paths:
+        filename = os.path.basename(path)
+        parts = filename.split("-")
+        if len(parts) >= 3:
+            patient_id = parts[1]
+            patient_dict[patient_id].append(path)
+        else:
+            print(f"Skipping malformed filename: {filename}")
+
+    patient_ids = list(patient_dict.keys())
+    random.shuffle(patient_ids)
+
+    split_index = int(len(patient_ids) * split_ratio)
+    train_ids = patient_ids[:split_index]
+    val_ids = patient_ids[split_index:]
+
+    train_files = [img for pid in train_ids for img in patient_dict[pid]]
+    val_files = [img for pid in val_ids for img in patient_dict[pid]]
+
+    return train_files, val_files
 
 
 def prepare_data(
@@ -74,12 +132,28 @@ def prepare_data(
         with open(file_path) as f:
             return torch.FloatTensor(json.load(f)[key])
 
-    train_transforms_list = [
-        monai.transforms.LoadImaged(keys=["image"]),
-        monai.transforms.EnsureChannelFirstd(keys=["image"]),
-    ]
+    # train_transforms_list = [
+    #     monai.transforms.LoadImaged(keys=["image"]),
+    #     monai.transforms.EnsureChannelFirstd(keys=["image"]),
+    # ]
 
-    train_transforms = Compose(train_transforms_list)
+    from monai.transforms import MapTransform, Compose, EnsureTyped
+
+    class LoadTorchTensord(MapTransform):
+        def __init__(self, keys): super().__init__(keys)
+
+        def __call__(self, data):
+            d = dict(data)
+            for k in self.keys:
+                d[k] = torch.load(d[k], map_location="cpu")  # [C,H,W]
+            return d
+
+    train_transforms = Compose([
+        LoadTorchTensord(keys=["image"]),
+        EnsureTyped(keys=["image"], dtype=torch.float32),  # or keep fp16 + autocast
+    ])
+
+    # train_transforms = Compose(train_transforms_list)
 
     train_ds = monai.data.CacheDataset(
         data=train_files, transform=train_transforms, cache_rate=cache_rate, num_workers=num_workers
@@ -188,30 +262,10 @@ def train_one_epoch(
     amp: bool = True,
 ) -> torch.Tensor:
     """
-    Train the model for one epoch.
-
-    Args:
-        epoch (int): Current epoch number.
-        unet (torch.nn.Module): UNet model.
-        train_loader (DataLoader): Data loader for training.
-        optimizer (torch.optim.Optimizer): Optimizer.
-        lr_scheduler (torch.optim.lr_scheduler.PolynomialLR): Learning rate scheduler.
-        loss_pt (torch.nn.L1Loss): Loss function.
-        scaler (GradScaler): Gradient scaler for mixed precision training.
-        scale_factor (torch.Tensor): Scaling factor.
-        noise_scheduler (torch.nn.Module): Noise scheduler.
-        num_images_per_batch (int): Number of images per batch.
-        num_train_timesteps (int): Number of training timesteps.
-        device (torch.device): Device to use for training.
-        logger (logging.Logger): Logger for logging information.
-        amp (bool): Use automatic mixed precision training.
-
-    Returns:
-        torch.Tensor: Training loss for the epoch.
+    Train the model for one epoch on 2D latent embeddings shaped (B, 4, 64, 64).
+    No spacing/region/class conditioning is used; UNet inputs are (x, timesteps).
+    Returns a 2-element tensor: [sum_loss, num_iters].
     """
-    include_modality = unet.num_class_embeds is not None
-
-
     current_lr = optimizer.param_groups[0]["lr"]
     logger.info(f"Epoch {epoch + 1}, lr {current_lr}.")
 
@@ -221,56 +275,51 @@ def train_one_epoch(
     unet.train()
     for train_data in train_loader:
         current_lr = optimizer.param_groups[0]["lr"]
-
         _iter += 1
-        images = train_data["image"].to(device)
+
+        images = train_data["image"].to(device)          # (B, 4, 64, 64)
         images = images * scale_factor
 
-        # We trained with only CT in this version
-        if include_modality:
-            modality_tensor = torch.ones((len(images),), dtype=torch.long).to(device)
-        spacing_tensor = train_data["spacing"].to(device)
+        # Optional one-time sanity log
+        if epoch == 0 and _iter == 1:
+            m = unet.module if hasattr(unet, "module") else unet
+            first_w = next(m.parameters())
+            logger.info(f"[sanity] images shape: {tuple(images.shape)} (expect (B,4,64,64))")
+            logger.info(f"[sanity] first conv weight: {tuple(first_w.shape)} (e.g., (64,4,3,3) for 2D)")
 
         optimizer.zero_grad(set_to_none=True)
 
         with autocast("cuda", enabled=amp):
             noise = torch.randn_like(images)
 
-            if isinstance(noise_scheduler, RFlowScheduler):
+            # Timesteps: prefer scheduler's sampler if available (Rectified Flow),
+            # otherwise uniform random integers in [0, num_train_timesteps).
+            if hasattr(noise_scheduler, "sample_timesteps"):
                 timesteps = noise_scheduler.sample_timesteps(images)
             else:
-                timesteps = torch.randint(0, num_train_timesteps, (images.shape[0],), device=images.device).long()
+                timesteps = torch.randint(
+                    0, num_train_timesteps, (images.shape[0],), device=images.device
+                ).long()
 
-            noisy_latent = noise_scheduler.add_noise(original_samples=images, noise=noise, timesteps=timesteps)
+            noisy_latent = noise_scheduler.add_noise(
+                original_samples=images, noise=noise, timesteps=timesteps
+            )
 
-            # Create a dictionary to store the inputs
-            unet_inputs = {
-                "x": noisy_latent,
-                "timesteps": timesteps,
-                "spacing_tensor": spacing_tensor,
-            }
+            # Forward UNet (no spacing/class labels for pure 2D latent setup)
+            model_output = unet(x=noisy_latent, timesteps=timesteps)
 
-            if include_modality:
-                unet_inputs.update(
-                    {
-                        "class_labels": modality_tensor,
-                    }
-                )
-            model_output = unet(**unet_inputs)
-
-            if noise_scheduler.prediction_type == DDPMPredictionType.EPSILON:
-                # predict noise
-                model_gt = noise
-            elif noise_scheduler.prediction_type == DDPMPredictionType.SAMPLE:
-                # predict sample
-                model_gt = images
-            elif noise_scheduler.prediction_type == DDPMPredictionType.V_PREDICTION:
-                # predict velocity
-                model_gt = images - noise
+            # Determine target based on scheduler prediction_type (enum or string)
+            pred_type = getattr(noise_scheduler, "prediction_type", None)
+            if pred_type == DDPMPredictionType.EPSILON or str(pred_type).lower() == "epsilon":
+                model_gt = noise                              # predict noise
+            elif pred_type == DDPMPredictionType.SAMPLE or str(pred_type).lower() == "sample":
+                model_gt = images                             # predict clean sample
+            elif pred_type == DDPMPredictionType.V_PREDICTION or str(pred_type).lower() in {"v", "v_prediction"}:
+                model_gt = images - noise                     # predict velocity
             else:
                 raise ValueError(
-                    "noise scheduler prediction type has to be chosen from ",
-                    f"[{DDPMPredictionType.EPSILON},{DDPMPredictionType.SAMPLE},{DDPMPredictionType.V_PREDICTION}]",
+                    f"Unsupported prediction_type from noise scheduler: {pred_type}. "
+                    "Expected epsilon/sample/v_prediction."
                 )
 
             loss = loss_pt(model_output.float(), model_gt.float())
@@ -288,7 +337,6 @@ def train_one_epoch(
         loss_torch[0] += loss.item()
         loss_torch[1] += 1.0
 
-
         logger.info(
             "[{0}] epoch {1}, iter {2}/{3}, loss: {4:.4f}, lr: {5:.12f}.".format(
                 str(datetime.now())[:19], epoch + 1, _iter, len(train_loader), loss.item(), current_lr
@@ -299,6 +347,8 @@ def train_one_epoch(
         dist.all_reduce(loss_torch, op=torch.distributed.ReduceOp.SUM)
 
     return loss_torch
+
+
 
 
 def save_checkpoint(
@@ -352,9 +402,11 @@ def diff_model_train(
     torch.cuda.set_device(device)
     logger = setup_logging("training")
 
+    world_size = 1
     logger.info(f"Using {device} of {world_size}")
 
     logger.info(f"[config] ckpt_folder -> {args.model_dir}.")
+    logger.info(f"[config] image_path -> {args.image_path}.")
     logger.info(f"[config] data_root -> {args.embedding_base_dir}.")
     logger.info(f"[config] data_list -> {args.json_data_list}.")
     logger.info(f"[config] lr -> {args.diffusion_unet_train['lr']}.")
@@ -366,22 +418,18 @@ def diff_model_train(
     unet = load_unet(args, device, logger)
     noise_scheduler = define_instance(args, "noise_scheduler")
 
-    filenames_train = load_filenames(args.json_data_list)
+    # filenames_train = load_filenames(args.json_data_list)  # deprecated
+    filenames_train, filenames_valid = load_dataset_by_patient_id(args.image_path, split_ratio=0.8, seed=42)
     logger.info(f"num_files_train: {len(filenames_train)}")
 
     train_files = []
-    for _i in range(len(filenames_train)):
-        str_img = os.path.join(args.embedding_base_dir, filenames_train[_i])
-        if not os.path.exists(str_img):
-            continue
-
-        str_info = os.path.join(args.embedding_base_dir, filenames_train[_i]) + ".json"
-        train_files_i = {"image": str_img, "spacing": str_info}
-        train_files.append(train_files_i)
-    if dist.is_initialized():
-        train_files = partition_dataset(
-            data=train_files, shuffle=True, num_partitions=dist.get_world_size(), even_divisible=True
-        )[0]
+    for p in filenames_train:
+        pt_path = latent_pt_path(args.embedding_base_dir, args.image_path, p)  # -> .../_emb.pt
+        if os.path.exists(pt_path):
+            train_files.append({"image": pt_path})
+        else:
+            # Optional: print or collect missing items for debugging
+            pass
 
     train_loader = prepare_data(
         train_files,
@@ -440,24 +488,26 @@ def diff_model_train(
         dist.destroy_process_group()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Diffusion Model Training")
-    parser.add_argument(
-        "--env_config",
-        type=str,
-        default="./configs/environment_maisi_diff_model.json",
-        help="Path to environment configuration file",
-    )
-    parser.add_argument(
-        "--model_config",
-        type=str,
-        default="./configs/config_maisi_diff_model.json",
-        help="Path to model training/inference configuration",
-    )
-    parser.add_argument(
-        "--model_def", type=str, default="./configs/config_maisi.json", help="Path to model definition file"
-    )
-    parser.add_argument("--no_amp", dest="amp", action="store_false", help="Disable automatic mixed precision training")
+    parser.add_argument("--env_config",   type=str, default="./configs/environment_maisi_diff_model.json",
+                        help="Path to environment configuration file")
+    parser.add_argument("--model_config", type=str, default="./configs/config_maisi_diff_model.json",
+                        help="Path to model training/inference configuration")
+    parser.add_argument("--model_def",    type=str, default="./configs/config_maisi.json",
+                        help="Path to model definition file")
+    parser.add_argument("--no_amp", dest="amp", action="store_false",
+                        help="Disable automatic mixed precision training")
+    parser.set_defaults(amp=True)
+    args = parser.parse_args(argv)
 
-    args = parser.parse_args()
     diff_model_train(args.env_config, args.model_config, args.model_def, args.amp)
+
+
+if __name__ == "__main__":
+    main([
+        "--env_config",   "/home/user/Thesis/tutorials/generation/maisi/configs/environment_maisi_diff_model.json",
+        "--model_config", "/home/user/Thesis/tutorials/generation/maisi/configs/config_maisi2d-ddpm.json",
+        "--model_def",    "/home/user/Thesis/tutorials/generation/maisi/configs/config_maisi_diff_model.json",
+        # "--no_amp",  # uncomment to disable AMP
+    ])

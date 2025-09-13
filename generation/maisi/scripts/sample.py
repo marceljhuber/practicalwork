@@ -29,14 +29,14 @@ from tqdm import tqdm
 from monai.inferers.inferer import SlidingWindowInferer
 from monai.networks.schedulers import RFlowScheduler, DDPMScheduler
 
-from .augmentation import augmentation
+# from .augmentation import augmentation
 from .quality_check import is_outlier
 from .utils import (
     binarize_labels,
-    general_mask_generation_post_process,
-    get_body_region_index_from_mask,
+    # general_mask_generation_post_process,
+    # get_body_region_index_from_mask,
     remap_labels,
-    dynamic_infer,
+    # dynamic_infer,
 )
 
 
@@ -170,7 +170,7 @@ def ldm_conditional_sample_one_mask(
         ###### post process #####
         data = synthetic_mask.squeeze().cpu().detach().numpy()
 
-        data = general_mask_generation_post_process(data, target_tumor_label=target_tumor_label, device=device)
+        # data = general_mask_generation_post_process(data, target_tumor_label=target_tumor_label, device=device)
         synthetic_mask = torch.from_numpy(data).unsqueeze(0).unsqueeze(0).to(device)
 
     return synthetic_mask

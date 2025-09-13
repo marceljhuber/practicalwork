@@ -19,6 +19,21 @@ import torch
 import torch.distributed as dist
 from monai.utils import RankFilter
 
+def initialize_distributed(num_gpus: int) -> tuple:
+    """
+    Initialize distributed training.
+
+    Returns:
+        tuple: local_rank, world_size, and device.
+    """
+    local_rank = 0
+    world_size = 1
+
+    device = torch.device("cuda", local_rank)
+    torch.cuda.set_device(device)
+
+    return local_rank, world_size, device
+
 
 def setup_logging(logger_name: str = "") -> logging.Logger:
     """
